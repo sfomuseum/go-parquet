@@ -21,3 +21,15 @@ NewWriter[T any](ctx context.Context, uri string) (*ParquetWriter[T], error)
 Which mimics the `parquet-go/parquet-go.GenericWriter` but buffers rows and writes them in batches.
 
 I have copy-pasted these functions in to different packages enough times that it seemed worth putting them in a common `import`-able package of their own.
+
+## Memory use
+
+`Iterate` reads records in batches rather than loading whole files into memory.
+
+A writer holds rows in memory until they are written out as a row group, which by default only happens when it is closed. To limit memory use call `Flush` periodically, or pass any `parquet-go` writer options to the constructor:
+
+```
+wr, err := parquet.NewWriter[Record](ctx, "records.parquet", parquet_go.MaxRowsPerRowGroup(50000))
+```
+
+Rows are buffered before being passed to `parquet-go`. The size of that buffer (10,000 rows by default) can be changed with `SetBatchSize`.

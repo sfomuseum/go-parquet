@@ -32,8 +32,28 @@ func OpenURI(uri string) (ReadCloserAt, int64, error) {
 
 	defer success.Release()
 
-	promise.Call("then", success)
-	resp := <-ch
+	failure_ch := make(chan error, 1)
+
+	failure := js.FuncOf(func(this js.Value, args []js.Value) any {
+		failure_ch <- fmt.Errorf("Network error, %s", args[0].Call("toString").String())
+		return nil
+	})
+
+	defer failure.Release()
+
+	promise.Call("then", success, failure)
+
+	var resp js.Value
+
+	select {
+	case resp = <-ch:
+	case err := <-failure_ch:
+		return nil, 0, err
+	}
+
+	if !resp.Get("ok").Bool() {
+		return nil, 0, fmt.Errorf("Unexpected status code for %s: %d", uri, resp.Get("status").Int())
+	}
 
 	var content_len int64
 

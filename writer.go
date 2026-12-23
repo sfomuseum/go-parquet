@@ -2,6 +2,7 @@ package parquet
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -21,6 +22,9 @@ func NopWriteCloser(w io.Writer) io.WriteCloser {
 	return nopWriteCloser{w}
 }
 
+// DefaultBatchSize is the number of rows a [ParquetWriter] buffers before writing them.
+const DefaultBatchSize int = 10000
+
 // ParquetWriter is a convenience struct for wrapping the creation of both a Parquet "GenericWriter"
 // and the underlying [io.Writer] instance that it writes to.
 type ParquetWriter[T any] struct {
@@ -33,8 +37,9 @@ type ParquetWriter[T any] struct {
 
 // NewWriter returns a new [ParquetWriter] instance configured using 'uri'. If 'uri' is "-"
 // then data written (to the writer) will be dispatched to STDOUT. Otherwise 'uri' will be
-// treated as the path to a file on the local filesystem.
-func NewWriter[T any](ctx context.Context, uri string) (*ParquetWriter[T], error) {
+// treated as the path to a file on the local filesystem, and any existing file is truncated.
+// Zero or more 'opts' are passed to the underlying Parquet `GenericWriter`.
+func NewWriter[T any](ctx context.Context, uri string, opts ...parquet_go.WriterOption) (*ParquetWriter[T], error) {
 
 	var wr io.WriteCloser
 
@@ -51,7 +56,7 @@ func NewWriter[T any](ctx context.Context, uri string) (*ParquetWriter[T], error
 			return nil, err
 		}
 
-		w, err := os.OpenFile(abs_uri, os.O_RDWR|os.O_CREATE, 0644)
+		w, err := os.OpenFile(abs_uri, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0644)
 
 		if err != nil {
 			return nil, fmt.Errorf("Failed to open %s for writing, %w", uri, err)
@@ -60,12 +65,14 @@ func NewWriter[T any](ctx context.Context, uri string) (*ParquetWriter[T], error
 		wr = w
 	}
 
-	return NewWriterWithIoWriteCloser[T](ctx, wr)
+	return NewWriterWithIoWriteCloser[T](ctx, wr, opts...)
 }
 
-func NewWriterWithIoWriteCloser[T any](ctx context.Context, wr io.WriteCloser) (*ParquetWriter[T], error) {
+// NewWriterWithIoWriteCloser returns a new [ParquetWriter] instance which writes to 'wr'.
+// Zero or more 'opts' are passed to the underlying Parquet `GenericWriter`.
+func NewWriterWithIoWriteCloser[T any](ctx context.Context, wr io.WriteCloser, opts ...parquet_go.WriterOption) (*ParquetWriter[T], error) {
 
-	p_wr := parquet_go.NewGenericWriter[T](wr)
+	p_wr := parquet_go.NewGenericWriter[T](wr, opts...)
 
 	mu := new(sync.RWMutex)
 	buf := make([]T, 0)
@@ -73,12 +80,22 @@ func NewWriterWithIoWriteCloser[T any](ctx context.Context, wr io.WriteCloser) (
 	pw := &ParquetWriter[T]{
 		writer:         wr,
 		parquet_writer: p_wr,
-		batch_size:     10000,
+		batch_size:     DefaultBatchSize,
 		buffer:         buf,
 		mu:             mu,
 	}
 
 	return pw, nil
+}
+
+// SetBatchSize sets the number of rows to buffer before writing them. A value of 1 or less
+// writes rows immediately.
+func (pw *ParquetWriter[T]) SetBatchSize(size int) {
+
+	pw.mu.Lock()
+	defer pw.mu.Unlock()
+
+	pw.batch_size = size
 }
 
 // WriteRow writes a single record of type T to the underlying Parquet writer.
@@ -88,7 +105,8 @@ func (pw *ParquetWriter[T]) WriteRow(row T) (int, error) {
 	return pw.Write([]T{row})
 }
 
-// Write will dispatch 'rows' to the underlying Parquet `GenericWriter` instance.
+// Write buffers 'rows', dispatching them to the underlying Parquet `GenericWriter` instance
+// once the batch size is reached. It returns the number of rows accepted.
 func (pw *ParquetWriter[T]) Write(rows []T) (int, error) {
 
 	pw.mu.Lock()
@@ -96,23 +114,31 @@ func (pw *ParquetWriter[T]) Write(rows []T) (int, error) {
 
 	pw.buffer = append(pw.buffer, rows...)
 
-	var n int
-	var err error
-
 	if len(pw.buffer) >= pw.batch_size {
 
-		n, err = pw.writeBuffer()
+		_, err := pw.writeBuffer()
 
 		if err != nil {
 			return 0, err
 		}
 	}
 
-	return n, err
+	return len(rows), nil
 }
 
-// Flush will invoke the  underlying Parquet `GenericWriter` instance's `Flush` method.
+// Flush writes any buffered rows and then invokes the underlying Parquet `GenericWriter`
+// instance's `Flush` method, which writes them out as a row group and frees their memory.
 func (pw *ParquetWriter[T]) Flush() error {
+
+	pw.mu.Lock()
+	defer pw.mu.Unlock()
+
+	_, err := pw.writeBuffer()
+
+	if err != nil {
+		return err
+	}
+
 	return pw.parquet_writer.Flush()
 }
 
@@ -127,30 +153,32 @@ func (pw *ParquetWriter[T]) ParquetWriter() *parquet_go.GenericWriter[T] {
 }
 
 // Close will flush any remaining output and close both the underlying Parquet `GenericWriter`
-// and [io.WriteCloser] instances.
-func (pw *ParquetWriter[T]) Close() error {
+// and [io.WriteCloser] instances. The [io.WriteCloser] is closed even if writing fails.
+func (pw *ParquetWriter[T]) Close() (close_err error) {
 
 	pw.mu.Lock()
 	defer pw.mu.Unlock()
 
+	defer func() {
+
+		err := pw.writer.Close()
+
+		if err != nil {
+			close_err = errors.Join(close_err, fmt.Errorf("Failed to close writer, %w", err))
+		}
+	}()
+
+	// Returning before the footer is written means an incomplete file can't be read
 	_, err := pw.writeBuffer()
 
 	if err != nil {
-		return err
+		return fmt.Errorf("Failed to write buffered rows, %w", err)
 	}
-
-	pw.parquet_writer.Flush()
 
 	err = pw.parquet_writer.Close()
 
 	if err != nil {
 		return fmt.Errorf("Failed to close Parquet writer, %w", err)
-	}
-
-	err = pw.writer.Close()
-
-	if err != nil {
-		return fmt.Errorf("Failed to close writer, %w", err)
 	}
 
 	return nil
