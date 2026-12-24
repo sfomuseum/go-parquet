@@ -70,159 +70,214 @@ func FindRecordByIdWithParquetFile[T any, K Id](file io.ReaderAt, pf *parquet.Fi
 	}
 }
 
-func FindRecordByIdWithParquetFileAll[T any, K Id](file io.ReaderAt, pf *parquet.File, id K) ([]T, error) {
+// FindRecordByIdWithParquetFileAll returns all the records in 'pf' matching 'id'. All reads are
+// made through 'pf'; the first argument is not used and is kept for compatibility.
+func FindRecordByIdWithParquetFileAll[T any, K Id](_ io.ReaderAt, pf *parquet.File, id K) ([]T, error) {
 
-	id_idx := -1
+	id_idx := 0
 
-	fields := pf.Schema().Fields()
+	// Nested columns mean that the position of a field is not necessarily the position of its column
+	leaf, ok := pf.Schema().Lookup("id")
 
-	for i, field := range fields {
-
-		if field.Name() == "id" {
-			id_idx = i
-			break
-		}
+	if ok {
+		id_idx = leaf.ColumnIndex
 	}
 
-	if id_idx == -1 {
-		id_idx = 0
-	}
-
-	// Prepare a parquet.Value representation of our target ID for Bloom filter evaluation
-
-	var parquet_v parquet.Value
+	var target parquet.Value
 
 	switch v := any(id).(type) {
 	case int64:
-		parquet_v = parquet.Int64Value(v)
+		target = parquet.Int64Value(v)
 	case string:
-		parquet_v = parquet.ByteArrayValue([]byte(v))
+		target = parquet.ByteArrayValue([]byte(v))
 	}
 
-	var row_idx int64 = 0
+	// rg_start is the position in the file of the first row in a row group
+	var rg_start int64
 	var matched_idx []int64
+
+	values := make([]parquet.Value, 1024)
 
 	for _, rg := range pf.RowGroups() {
 
 		chunks := rg.ColumnChunks()
 
-		if len(chunks) <= id_idx {
-			continue
-		}
+		if len(chunks) > id_idx {
 
-		id_chunk := chunks[id_idx]
-
-		bf := id_chunk.BloomFilter()
-
-		if bf != nil {
-
-			hasValue, err := bf.Check(parquet_v)
-
-			if err == nil && !hasValue {
-				row_idx += rg.NumRows()
-				continue
-			}
-		}
-
-		id_pages := id_chunk.Pages()
-
-		for {
-
-			p, err := id_pages.ReadPage()
+			rows, err := findRows(chunks[id_idx], id, target, values)
 
 			if err != nil {
-
-				if errors.Is(err, io.EOF) {
-					break
-				}
-
-				id_pages.Close()
 				return nil, err
 			}
 
-			// Branch depending on key type for optimized vector scans
-			switch any(id).(type) {
-			case int64:
+			for _, row := range rows {
+				matched_idx = append(matched_idx, rg_start+row)
+			}
+		}
 
-				target := any(id).(int64)
+		rg_start += rg.NumRows()
+	}
 
-				int64_r, ok := p.Values().(parquet.Int64Reader)
+	return fetchFullRowsAt[T](pf, matched_idx)
+}
 
-				if ok {
+// findRows returns the positions, relative to the start of the column chunk, of values matching 'id'.
+// The bloom filter and page index are used, if present, to avoid reading pages.
+func findRows[K Id](chunk parquet.ColumnChunk, id K, target parquet.Value, values []parquet.Value) ([]int64, error) {
 
-					id_buf := make([]int64, p.NumValues())
-					n, _ := int64_r.ReadInt64s(id_buf)
+	// Bloom filters and min/max statistics can only be trusted if the column and ID have the same type
+	same_type := chunk.Type().Kind() == target.Kind()
 
-					for i := 0; i < n; i++ {
+	if same_type {
 
-						if id_buf[i] == target {
-							// id_pages.Close()
-							// exactRowIndex := row_idx + int64(i)
-							// return fetchFullRowAt[T](file, exactRowIndex)
+		bf := chunk.BloomFilter()
 
-							matched_idx = append(matched_idx, row_idx+int64(i))
-						}
-					}
+		if bf != nil {
 
-					row_idx += int64(n)
+			has_value, err := bf.Check(target)
+
+			if err == nil && !has_value {
+				return nil, nil
+			}
+		}
+	}
+
+	pages := chunk.Pages()
+	defer pages.Close()
+
+	var matches []int64
+
+	// scan appends the matches in the next page, whose first row is 'row', and returns the
+	// number of values in the page.
+	scan := func(row int64) (int64, error) {
+
+		p, err := pages.ReadPage()
+
+		if err != nil {
+			return 0, err
+		}
+
+		defer parquet.Release(p)
+
+		r := p.Values()
+		var count int64
+
+		for {
+
+			n, err := r.ReadValues(values)
+
+			for i, v := range values[:n] {
+
+				if matchesId(v, id) {
+					matches = append(matches, row+count+int64(i))
+				}
+			}
+
+			count += int64(n)
+
+			if errors.Is(err, io.EOF) {
+				return count, nil
+			}
+
+			if err != nil {
+				return count, err
+			}
+
+			if n == 0 {
+				return count, io.ErrNoProgress
+			}
+		}
+	}
+
+	if same_type {
+
+		column_index, column_err := chunk.ColumnIndex()
+		offset_index, offset_err := chunk.OffsetIndex()
+
+		if column_err == nil && offset_err == nil && column_index.NumPages() == offset_index.NumPages() {
+
+			compare := chunk.Type().Compare
+
+			for i := range column_index.NumPages() {
+
+				if column_index.NullPage(i) || compare(target, column_index.MinValue(i)) < 0 || compare(target, column_index.MaxValue(i)) > 0 {
 					continue
 				}
 
-			case string:
+				first_row := offset_index.FirstRowIndex(i)
+				err := pages.SeekToRow(first_row)
 
-				target := any(id).(string)
-				// Strings use the generic underlying Value scanner
-				values := make([]parquet.Value, p.NumValues())
-
-				n, _ := p.Values().ReadValues(values)
-
-				for i := 0; i < n; i++ {
-					if values[i].String() == target {
-						// id_pages.Close()
-						// exact_idx := row_idx + int64(i)
-						// return fetchFullRowAt[T](file, exact_idx)
-
-						matched_idx = append(matched_idx, row_idx+int64(i))
-					}
-				}
-				row_idx += int64(n)
-				continue
-			}
-
-			// Catch-all structural fallback evaluation
-			values := make([]parquet.Value, p.NumValues())
-			n, _ := p.Values().ReadValues(values)
-			for i := 0; i < n; i++ {
-				match := false
-
-				int_v, ok := any(id).(int64)
-
-				if ok && values[i].Int64() == int_v {
-					match = true
-				} else if str_v, ok := any(id).(string); ok && values[i].String() == str_v {
-					match = true
+				if err != nil {
+					return nil, fmt.Errorf("Failed to seek to row at index %d, %w", first_row, err)
 				}
 
-				if match {
-					//id_pages.Close()
-					//exact_idx := row_idx + int64(i)
-					//return fetchFullRowAt[T](file, exact_idx)
-					matched_idx = append(matched_idx, row_idx+int64(i))
+				_, err = scan(first_row)
+
+				if err != nil {
+					return nil, fmt.Errorf("Failed to read page, %w", err)
 				}
 			}
 
-			row_idx += int64(n)
+			return matches, nil
 		}
-
-		id_pages.Close()
 	}
 
-	return fetchFullRowsAt[T](file, pf, matched_idx)
+	var row int64
+
+	for {
+
+		n, err := scan(row)
+
+		if errors.Is(err, io.EOF) {
+			return matches, nil
+		}
+
+		if err != nil {
+			return nil, fmt.Errorf("Failed to read page, %w", err)
+		}
+
+		row += n
+	}
 }
 
-func fetchFullRowsAt[T any](file io.ReaderAt, pf *parquet.File, row_idx []int64) ([]T, error) {
+// matchesId reports whether 'v' is equal to 'id'.
+func matchesId[K Id](v parquet.Value, id K) bool {
 
-	reader := parquet.NewReader(file, pf.Schema())
+	if v.IsNull() {
+		return false
+	}
+
+	switch target := any(id).(type) {
+	case int64:
+
+		switch v.Kind() {
+		case parquet.Int64:
+			return v.Int64() == target
+		case parquet.Int32:
+			return int64(v.Int32()) == target
+		}
+
+	case string:
+
+		switch v.Kind() {
+		case parquet.ByteArray, parquet.FixedLenByteArray:
+			return string(v.ByteArray()) == target
+		default:
+			return v.String() == target
+		}
+	}
+
+	return false
+}
+
+func fetchFullRowsAt[T any](pf *parquet.File, row_idx []int64) ([]T, error) {
+
+	if len(row_idx) == 0 {
+		return []T{}, nil
+	}
+
+	// Passing 'pf' reuses the already opened file rather than reading its metadata again
+	reader := parquet.NewReader(pf, pf.Schema())
 	defer reader.Close()
 
 	results := make([]T, 0, len(row_idx))

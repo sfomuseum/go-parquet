@@ -28,7 +28,7 @@ func Iterate[T any](ctx context.Context, uris ...string) iter.Seq2[*T, error] {
 
 			logger.Debug("Read records from URI")
 
-			if !iterateURI[T](uri, yield) {
+			if !iterateURI[T](ctx, uri, yield) {
 				return
 			}
 		}
@@ -36,9 +36,9 @@ func Iterate[T any](ctx context.Context, uris ...string) iter.Seq2[*T, error] {
 }
 
 // iterateURI yields the records in 'uri'. It returns false if iteration should stop.
-func iterateURI[T any](uri string, yield func(*T, error) bool) bool {
+func iterateURI[T any](ctx context.Context, uri string, yield func(*T, error) bool) bool {
 
-	r, sz, err := OpenURI(uri)
+	r, sz, err := OpenURIWithOptions(ctx, uri, nil)
 
 	if err != nil {
 		yield(nil, fmt.Errorf("Failed to open URI '%s', %w", uri, err))

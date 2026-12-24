@@ -5,6 +5,7 @@ package parquet
 import (
 	"errors"
 	"io"
+	"math"
 	"sync"
 )
 
@@ -19,6 +20,7 @@ var _ ReadCloserAt = (*cachedReaderAt)(nil)
 
 type cachedReaderAt struct {
 	src    io.ReadCloser
+	size   int64 // -1 if unknown
 	buf    []byte
 	closed bool
 	err    error
@@ -27,24 +29,32 @@ type cachedReaderAt struct {
 
 func NewCachedReaderAt(src io.ReadCloser) ReadCloserAt {
 	return &cachedReaderAt{
-		src: src,
+		src:  src,
+		size: -1,
 	}
 }
 
-func (c *cachedReaderAt) ReadAt(p []byte, off int64) (int, error) {
-
-	if off < 0 {
-		return 0, errors.New("cachedReaderAt.ReadAt: negative offset")
-	}
+// Size returns the length of the source, which parquet-go needs to determine. If it was not
+// known when the reader was created then the source is read to the end.
+func (c *cachedReaderAt) Size() int64 {
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	reqEnd := off + int64(len(p))
+	if c.size >= 0 {
+		return c.size
+	}
+
+	c.fill(math.MaxInt64)
+	return int64(len(c.buf))
+}
+
+// fill pulls data into the cache until it is 'end' bytes long or hits EOF/error. c.mu must be held.
+func (c *cachedReaderAt) fill(end int64) {
+
 	var tmp []byte
 
-	// Pull data into cache until we satisfy the request or hit EOF/error
-	for reqEnd > int64(len(c.buf)) && !c.closed {
+	for end > int64(len(c.buf)) && !c.closed {
 		if tmp == nil {
 			tmp = make([]byte, 4096)
 		}
@@ -61,6 +71,20 @@ func (c *cachedReaderAt) ReadAt(p []byte, off int64) (int, error) {
 			break
 		}
 	}
+}
+
+func (c *cachedReaderAt) ReadAt(p []byte, off int64) (int, error) {
+
+	if off < 0 {
+		return 0, errors.New("cachedReaderAt.ReadAt: negative offset")
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	reqEnd := off + int64(len(p))
+
+	c.fill(reqEnd)
 
 	bufLen := int64(len(c.buf))
 
